@@ -38,10 +38,10 @@
 		<idgenVersion>4.5.0</idgenVersion>
 		<metadatadeployVersion>1.11.0</metadatadeployVersion>
 		<metadatasharingVersion>1.5.0</metadatasharingVersion>
-		<reportingVersion>1.25.0</reportingVersion>
+		<reportingVersion>2.1.0</reportingVersion>
 		<serializationxstreamVersion>0.2.14</serializationxstreamVersion>
 		<uiframeworkVersion>3.23.0</uiframeworkVersion>
-		<reportingcompatibilityVersion>2.0.9</reportingcompatibilityVersion>
+		<reportingcompatibilityVersion>2.10.0</reportingcompatibilityVersion>
 
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 	</properties>

@@ -36,23 +36,16 @@ import java.util.*;
 /**
  * Report manager
  */
+
 @Component
 public class ReportManager implements ContentManager {
 
 	protected static final Log log = LogFactory.getLog(ReportManager.class);
 
 	private Map<String, ReportDescriptor> reports = new LinkedHashMap<String, ReportDescriptor>();
-
 	private List<ReportDescriptor> commonReports = new ArrayList<ReportDescriptor>();
-
 	private Map<String, ReportBuilder> builders = new HashMap<String, ReportBuilder>();
-
 	private List<ReportDescriptor> cohortAnalysisReports = new ArrayList<ReportDescriptor>();
-
-	public List<ReportDescriptor> getEhrReports(AppDescriptor app) {
-		return filterReports(ehrReports, app);
-	}
-
 	private List<ReportDescriptor> ehrReports = new ArrayList<ReportDescriptor>();
 
 	@Autowired
@@ -62,53 +55,47 @@ public class ReportManager implements ContentManager {
 	@Qualifier("kenyacore.genericCalcReportBuilder")
 	private CalculationReportBuilder calculationReportBuilder;
 
-	/**
-	 * @see org.openmrs.module.kenyacore.ContentManager#getPriority()
-	 */
+	// Injected — handles each save in its own REQUIRES_NEW transaction so that
+	// a single save failure cannot poison the outer transaction
+	@Autowired
+	@Qualifier("kenyacore.reportDefinitionSaver")
+	private ReportDefinitionSaver reportDefinitionSaver;
+
 	@Override
 	public int getPriority() {
 		return 80;
 	}
 
-	/**
-	 * @see org.openmrs.module.kenyacore.ContentManager#refresh()
-	 */
 	@Override
 	public synchronized void refresh() {
 		reports.clear();
+		commonReports.clear();
+		cohortAnalysisReports.clear();
+		ehrReports.clear();
+		builders.clear();
 
-		// Process report descriptor components
+		// Register report descriptors
 		for (ReportDescriptor descriptor : Context.getRegisteredComponents(ReportDescriptor.class)) {
 			if (reports.containsKey(descriptor.getTargetUuid())) {
 				throw new RuntimeException("Report " + descriptor.getTargetUuid() + " already registered");
 			}
-
 			reports.put(descriptor.getTargetUuid(), descriptor);
-
 			log.debug("Registered report descriptor: " + descriptor.getId());
 		}
 
-		// Process form configuration beans
+		// Register report configurations
 		for (ReportConfiguration configuration : Context.getRegisteredComponents(ReportConfiguration.class)) {
-			// Register common reports
 			if (configuration.getCommonReports() != null) {
 				commonReports.addAll(configuration.getCommonReports());
 			}
-
-			//Register cohort analysis reports here
 			if (configuration.getCohortAnalysis() != null) {
 				cohortAnalysisReports.addAll(configuration.getCohortAnalysis());
 			}
-			//Register ehr reports
 			if (configuration.getEhrReports() != null) {
 				ehrReports.addAll(configuration.getEhrReports());
 			}
-
-
-			// Register additional program specific reports
 			if (configuration.getProgramReports() != null) {
 				Map<ProgramDescriptor, Set<ReportDescriptor>> programReports = configuration.getProgramReports();
-
 				for (ProgramDescriptor programDescriptor : programReports.keySet()) {
 					for (ReportDescriptor report : programReports.get(programDescriptor)) {
 						programDescriptor.addReport(report);
@@ -117,7 +104,7 @@ public class ReportManager implements ContentManager {
 			}
 		}
 
-		// Process report builder components
+		// Register builders
 		for (ReportBuilder builder : Context.getRegisteredComponents(ReportBuilder.class)) {
 			Builds builds = builder.getClass().getAnnotation(Builds.class);
 			if (builds != null) {
@@ -127,68 +114,86 @@ public class ReportManager implements ContentManager {
 			}
 		}
 
-		// Build definitions if builder available
-		for (ReportDescriptor report : getAllReportDescriptors()) {
-			// We don't use usual load mechanism because we don't want to de-serialise the definition
-			ReportDefinition existingDefinition = getReportDefinitionStub(report.getTargetUuid());
+		// Purge stale definitions in its own independent transaction.
+		// REQUIRES_NEW ensures the DELETE commits before any saveDefinition() runs,
+		// eliminating duplicate key violations.
+		reportDefinitionSaver.purgeAllReportDefinitions();
 
+		// Build and save each report definition independently.
+		// Each save runs in its own REQUIRES_NEW transaction via ReportDefinitionSaver,
+		// so a failure in one report cannot mark the outer transaction as rollback-only
+		// and cannot affect subsequent reports.
+		for (ReportDescriptor report : getAllReportDescriptors()) {
 			ReportBuilder builder = getReportBuilder(report);
 
 			if (builder != null) {
-				ReportDefinition definition = builder.build(report);
-
-				// Steal id of existing definition
-				if (existingDefinition != null) {
-					definition.setId(existingDefinition.getId());
+				try {
+					ReportDefinition definition = builder.build(report);
+					definition.setUuid(report.getTargetUuid());
+					boolean saved = reportDefinitionSaver.saveDefinition(definition);
+					if (saved) {
+						log.debug("Successfully saved definition for report: " + report.getId());
+					} else {
+						log.warn("Definition for report: " + report.getId()
+								+ " was not saved. It will be built on demand when accessed.");
+					}
+				} catch (Exception e) {
+					// builder.build() itself failed (not saveDefinition)
+					log.error("Failed to build definition for report: " + report.getId()
+							+ ". It will be built on demand when accessed.", e);
 				}
-
-				definition.setUuid(report.getTargetUuid());
-
-				Context.getService(ReportDefinitionService.class).saveDefinition(definition);
-			}
-			else if (existingDefinition == null) {
-				throw new RuntimeException("Report " + report.getId() + " has no builder or existing definition");
+			} else {
+				ReportDefinition existingDefinition = getReportDefinitionStub(report.getTargetUuid());
+				if (existingDefinition == null) {
+					throw new RuntimeException(
+							"Report " + report.getId() + " has no builder or existing definition");
+				}
+				log.debug("No builder for report: " + report.getId()
+						+ " — using existing definition from DB.");
 			}
 		}
 	}
 
-	/**
-	 * Gets a report descriptor for the given report definition
-	 * @param definition the report definition
-	 * @return the report descriptor
-	 */
 	public ReportDescriptor getReportDescriptor(ReportDefinition definition) {
+		if (definition == null)
+			return null;
 		return reports.get(definition.getUuid());
 	}
 
-	/**
-	 * Gets all report descriptors
-	 * @@return the list of report descriptors
-	 */
+	public ReportDescriptor getReportDescriptorByUuid(String uuid) {
+		if (uuid == null)
+			return null;
+		return reports.get(uuid);
+	}
+
+	public ReportDefinition buildReportDefinition(ReportDescriptor report) {
+		if (report == null)
+			return null;
+		ReportBuilder builder = getReportBuilder(report);
+		if (builder != null) {
+			ReportDefinition definition = builder.build(report);
+			definition.setUuid(report.getTargetUuid());
+			return definition;
+		}
+		return null;
+	}
+
 	public List<ReportDescriptor> getAllReportDescriptors() {
 		return new ArrayList<ReportDescriptor>(reports.values());
 	}
 
-	/**
-	 * Gets all common (non program specific) reports
-	 * @@return the list of reports
-	 */
 	public List<ReportDescriptor> getCommonReports(AppDescriptor app) {
 		return filterReports(commonReports, app);
 	}
 
-	/**
-	 * Gets all common (non program specific) reports
-	 * @@return the list of reports
-	 */
 	public List<ReportDescriptor> getCohortAnalysisReports(AppDescriptor app) {
 		return filterReports(cohortAnalysisReports, app);
 	}
 
-	/**
-	 * Gets program specific reports
-	 * @@return the list of reports
-	 */
+	public List<ReportDescriptor> getEhrReports(AppDescriptor app) {
+		return filterReports(ehrReports, app);
+	}
+
 	public List<ReportDescriptor> getProgramReports(AppDescriptor app, Program program) {
 		ProgramDescriptor programDescriptor = programManager.getProgramDescriptor(program);
 		if (programDescriptor.getReports() != null) {
@@ -197,49 +202,28 @@ public class ReportManager implements ContentManager {
 		return Collections.emptyList();
 	}
 
-	/**
-	 * Gets a report builder for the given report
-	 * @param report the report
-	 * @return the report builder
-	 */
 	protected ReportBuilder getReportBuilder(ReportDescriptor report) {
-		// Look for specific builder
 		ReportBuilder builder = builders.get(report.getId());
-
-		// Can we use the generic calculation report builder?
 		if (builder == null && report instanceof CalculationReportDescriptor) {
 			builder = calculationReportBuilder;
 		}
-
 		return builder;
 	}
 
-	/**
-	 * Filters the given collection of reports to those applicable for the given application
-	 * @param app the application
-	 * @return the filtered reports
-	 */
 	protected List<ReportDescriptor> filterReports(Collection<ReportDescriptor> descriptors, AppDescriptor app) {
 		List<ReportDescriptor> filtered = new ArrayList<ReportDescriptor>();
 		for (ReportDescriptor descriptor : descriptors) {
-
-			// Filter by app id
 			if (app != null && descriptor.getApps() != null && !descriptor.getApps().contains(app)) {
 				continue;
 			}
-
 			filtered.add(descriptor);
 		}
-
 		return filtered;
 	}
 
-	/**
-	 * Gets a "stub" of a report definition from its UUID. We use this to avoid unnecessarily de-serializing definitions
-	 * @param uuid the UUID
-	 * @return the stub
-	 */
 	protected ReportDefinition getReportDefinitionStub(String uuid) {
+		if (uuid == null)
+			return null;
 		String query = "SELECT serialized_object_id, uuid FROM serialized_object WHERE uuid = '" + uuid + "'";
 		List<List<Object>> result = Context.getAdministrationService().executeSQL(query, true);
 		if (result.size() > 0) {
